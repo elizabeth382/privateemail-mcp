@@ -1,5 +1,6 @@
 import express from "express";
 import { ImapFlow } from "imapflow";
+import MailComposer from "nodemailer/lib/mail-composer/index.js";
 import { z } from "zod";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
@@ -17,8 +18,8 @@ const ALLOWED_EMAIL_DOMAIN = process.env.ALLOWED_EMAIL_DOMAIN || ""; // e.g. tho
 const FIRM_NAME = process.env.FIRM_NAME || "";                      // shown on the sign-in page, e.g. Thomas Law Group, P.C.
 const PORT = process.env.PORT || 3000;
 
-// Read-only connector: it only reads mail over IMAP and never sends.
-// (Render's free plan blocks outgoing SMTP, so send/reply tools were removed.)
+// Reads and organizes mail over IMAP (move, flag, trash, drafts). It never sends.
+// (Render's free plan blocks outgoing SMTP, so drafts are saved for you to send from Outlook.)
 const IMAP_HOST = process.env.IMAP_HOST || "mail.privateemail.com";
 const IMAP_PORT = Number(process.env.IMAP_PORT) || 993;
 
@@ -320,6 +321,148 @@ server.tool(
     });
 
     return { content: [{ type: "text", text: JSON.stringify(result) }] };
+  }
+);
+
+// ---- Organizing tools (IMAP only — these work on Render's free plan) ----
+// Nothing here sends mail or permanently deletes anything.
+
+// Find a folder by its special-use flag (e.g. \Drafts, \Trash), falling back to a name.
+async function findSpecialFolder(client, flag, fallbackName) {
+  const folders = await client.list();
+  const hit = folders.find((f) => f.specialUse === flag) ||
+    folders.find((f) => f.path.toLowerCase() === fallbackName.toLowerCase());
+  return hit ? hit.path : fallbackName;
+}
+
+const uidList = z.array(z.number().int()).min(1).max(100);
+const text = (obj) => ({ content: [{ type: "text", text: typeof obj === "string" ? obj : JSON.stringify(obj, null, 2) }] });
+
+server.tool(
+  "list_folders",
+  "List every folder in the mailbox, with its full path (use these paths as `folder` / `to_folder` in other tools).",
+  {},
+  async () => {
+    const folders = await withImap(creds, (client) => client.list());
+    return text(folders.map((f) => ({ path: f.path, specialUse: f.specialUse || undefined })));
+  }
+);
+
+server.tool(
+  "create_folder",
+  "Create a new mailbox folder. Use '/' or the server's delimiter for subfolders, e.g. 'Archive/2026'.",
+  { path: z.string().min(1).describe("Full path of the new folder") },
+  async ({ path }) => {
+    const res = await withImap(creds, (client) => client.mailboxCreate(path));
+    return text({ created: res.path, alreadyExisted: res.created === false });
+  }
+);
+
+server.tool(
+  "move_emails",
+  "Move one or more emails (by UID) from one folder to another, e.g. to file them into Archive or Action.",
+  {
+    uids: uidList.describe("UIDs from search_emails"),
+    to_folder: z.string().min(1).describe("Destination folder path (see list_folders)"),
+    folder: z.string().optional().describe("Source folder, defaults to INBOX"),
+  },
+  async ({ uids, to_folder, folder }) => {
+    const mailbox = folder || "INBOX";
+    const res = await withImap(creds, async (client) => {
+      const lock = await client.getMailboxLock(mailbox);
+      try {
+        return await client.messageMove(uids, to_folder, { uid: true });
+      } finally {
+        lock.release();
+      }
+    });
+    return text({ moved: uids.length, from: mailbox, to: res?.destination || to_folder });
+  }
+);
+
+server.tool(
+  "update_flags",
+  "Mark emails read/unread and/or flagged/unflagged (the flag shows as a follow-up flag in Outlook).",
+  {
+    uids: uidList.describe("UIDs from search_emails"),
+    folder: z.string().optional().describe("Folder, defaults to INBOX"),
+    read: z.boolean().optional().describe("true = mark read, false = mark unread"),
+    flagged: z.boolean().optional().describe("true = flag, false = clear flag"),
+  },
+  async ({ uids, folder, read, flagged }) => {
+    if (read === undefined && flagged === undefined) return text("Nothing to change: pass read and/or flagged.");
+    const mailbox = folder || "INBOX";
+    await withImap(creds, async (client) => {
+      const lock = await client.getMailboxLock(mailbox);
+      try {
+        const opts = { uid: true };
+        if (read === true) await client.messageFlagsAdd(uids, ["\\Seen"], opts);
+        if (read === false) await client.messageFlagsRemove(uids, ["\\Seen"], opts);
+        if (flagged === true) await client.messageFlagsAdd(uids, ["\\Flagged"], opts);
+        if (flagged === false) await client.messageFlagsRemove(uids, ["\\Flagged"], opts);
+      } finally {
+        lock.release();
+      }
+    });
+    return text({ updated: uids.length, folder: mailbox, read, flagged });
+  }
+);
+
+server.tool(
+  "trash_emails",
+  "Move emails to the Trash folder. This does NOT permanently delete them — they can be recovered from Trash in Outlook.",
+  {
+    uids: uidList.describe("UIDs from search_emails"),
+    folder: z.string().optional().describe("Source folder, defaults to INBOX"),
+  },
+  async ({ uids, folder }) => {
+    const mailbox = folder || "INBOX";
+    const trash = await withImap(creds, async (client) => {
+      const trashPath = await findSpecialFolder(client, "\\Trash", "Trash");
+      const lock = await client.getMailboxLock(mailbox);
+      try {
+        await client.messageMove(uids, trashPath, { uid: true });
+      } finally {
+        lock.release();
+      }
+      return trashPath;
+    });
+    return text({ trashed: uids.length, from: mailbox, to: trash });
+  }
+);
+
+server.tool(
+  "create_draft",
+  "Save a draft email to the Drafts folder. It is NOT sent — the user reviews and sends it from Outlook. To draft a reply, pass reply_to_uid so it threads correctly.",
+  {
+    to: z.string().describe("Recipient address(es), comma-separated"),
+    subject: z.string().describe("Subject line"),
+    body: z.string().describe("Plain-text body"),
+    cc: z.string().optional().describe("CC address(es), comma-separated"),
+    reply_to_uid: z.number().int().optional().describe("UID of the email being replied to (optional)"),
+    reply_folder: z.string().optional().describe("Folder of the email being replied to, defaults to INBOX"),
+  },
+  async ({ to, subject, body, cc, reply_to_uid, reply_folder }) => {
+    const draftsPath = await withImap(creds, async (client) => {
+      const headers = {};
+      if (reply_to_uid) {
+        const lock = await client.getMailboxLock(reply_folder || "INBOX");
+        try {
+          const orig = await client.fetchOne(reply_to_uid, { envelope: true }, { uid: true });
+          if (orig?.envelope?.messageId) {
+            headers.inReplyTo = orig.envelope.messageId;
+            headers.references = orig.envelope.messageId;
+          }
+        } finally {
+          lock.release();
+        }
+      }
+      const raw = await new MailComposer({ from: creds.user, to, cc, subject, text: body, ...headers }).compile().build();
+      const path = await findSpecialFolder(client, "\\Drafts", "Drafts");
+      await client.append(path, raw, ["\\Draft", "\\Seen"]);
+      return path;
+    });
+    return text({ saved_to: draftsPath, to, subject, note: "Draft saved, not sent. Open Drafts in Outlook to review and send." });
   }
 );
 
